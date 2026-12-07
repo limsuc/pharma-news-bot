@@ -2,13 +2,19 @@ name: Daily Pharma News
 
 on:
   schedule:
-    # 08:30 KST Monday-Friday = 23:30 UTC Sunday-Thursday.
-    - cron: "30 23 * * 0-4"
+    # Reserve a runner from 04:53 KST Monday-Friday, away from the hour.
+    - cron: "53 19 * * 0-4"
   workflow_dispatch:
 
 jobs:
   send-news:
     runs-on: ubuntu-latest
+    timeout-minutes: 245
+    concurrency:
+      group: daily-pharma-news-delivery
+      cancel-in-progress: false
+    # A scheduled rerun must never create a second post.
+    if: github.event_name != 'schedule' || github.run_attempt == '1'
 
     steps:
       - name: Checkout
@@ -39,7 +45,6 @@ jobs:
           MAX_NEWS: "12"
           DB_PATH: sent_news.db
           LOG_DIR: logs
-          TELEGRAM_RETRY_COUNT: "3"
           DAILYPHARM_ENABLED: "true"
           DAILYPHARM_LIMIT: "12"
           DAILYPHARM_PRIORITY_BONUS: "8"
@@ -48,7 +53,64 @@ jobs:
           SKIP_KOREA_HOLIDAYS: ${{ vars.SKIP_KOREA_HOLIDAYS }}
           TRUSTED_RSS_INCLUDE_ALL: ${{ vars.TRUSTED_RSS_INCLUDE_ALL }}
           MAX_ARTICLE_AGE_DAYS: ${{ vars.MAX_ARTICLE_AGE_DAYS }}
-        run: python main.py
+          EXACT_SCHEDULED_DELIVERY: ${{ github.event_name == 'schedule' }}
+          TELEGRAM_RETRY_COUNT: "${{ github.event_name == 'schedule' && '1' || '3' }}"
+        run: |
+          python -u - <<'PY'
+          from datetime import datetime, time as wall_time, timedelta
+          import os
+          import time
+          from zoneinfo import ZoneInfo
+
+          from main import main
+          from pharma_news_bot.telegram import TelegramSender
+
+          if os.environ["EXACT_SCHEDULED_DELIVERY"] != "true":
+              main()
+              raise SystemExit(0)
+
+          kst = ZoneInfo("Asia/Seoul")
+          now = datetime.now(kst)
+          target = datetime.combine(now.date(), wall_time(8, 30), kst)
+          prep = target - timedelta(minutes=3)
+          deadline = target + timedelta(minutes=1)
+          if (now.weekday() >= 5 or now.time() < wall_time(4, 45)
+                  or now >= deadline):
+              raise SystemExit("08:30 KST window unavailable; did not send a late post.")
+
+          def wait_until(when):
+              while (remaining := (when - datetime.now(kst)).total_seconds()) > 0:
+                  time.sleep(min(remaining, 60))
+
+          def ensure_window():
+              now = datetime.now(kst)
+              if not target <= now < deadline:
+                  raise RuntimeError("08:30 KST window missed; Telegram not called.")
+
+          original_send = TelegramSender.send
+
+          def scheduled_send(self, message):
+              wait_until(target)
+              ensure_window()
+              result = original_send(self, message)
+              receipt = result.get("result", {})
+              if result.get("dry_run"):
+                  return result
+              if not result.get("ok") or not receipt.get("date"):
+                  raise RuntimeError("Telegram send could not be verified.")
+              posted = datetime.fromtimestamp(receipt["date"], kst)
+              print(f"Telegram receipt: message_id={receipt.get('message_id')} posted_kst={posted.isoformat()}")
+              if posted >= deadline:
+                  print("::warning::Telegram accepted the message after the 08:30 KST minute.")
+              return result
+
+          TelegramSender.send = scheduled_send
+          print(f"Runner ready at {now.isoformat()}; collect from {prep.isoformat()}.")
+          wait_until(prep)
+          if datetime.now(kst) >= deadline:
+              raise SystemExit("08:30 KST window missed; no collection or send.")
+          main()
+          PY
 
       - name: Upload operation logs
         if: always()
