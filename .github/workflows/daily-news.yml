@@ -2,14 +2,22 @@ name: Daily Pharma News
 
 on:
   schedule:
-    # Reserve a runner from 04:53 KST Monday-Friday, away from the hour.
+    # KST weekdays 04:53, 05:23, 06:17, 07:13, 08:07.
+    # GitHub may drop or delay any scheduled event; submit independent slots.
     - cron: "53 19 * * 0-4"
+    - cron: "23 20 * * 0-4"
+    - cron: "17 21 * * 0-4"
+    - cron: "13 22 * * 0-4"
+    - cron: "7 23 * * 0-4"
   workflow_dispatch:
 
 jobs:
   send-news:
     runs-on: ubuntu-latest
     timeout-minutes: 245
+    permissions:
+      contents: read
+      statuses: write
     concurrency:
       group: daily-pharma-news-delivery
       cancel-in-progress: false
@@ -19,6 +27,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -53,6 +63,7 @@ jobs:
           SKIP_KOREA_HOLIDAYS: ${{ vars.SKIP_KOREA_HOLIDAYS }}
           TRUSTED_RSS_INCLUDE_ALL: ${{ vars.TRUSTED_RSS_INCLUDE_ALL }}
           MAX_ARTICLE_AGE_DAYS: ${{ vars.MAX_ARTICLE_AGE_DAYS }}
+          GITHUB_DELIVERY_TOKEN: ${{ github.token }}
           EXACT_SCHEDULED_DELIVERY: ${{ github.event_name == 'schedule' }}
           TELEGRAM_RETRY_COUNT: "${{ github.event_name == 'schedule' && '1' || '3' }}"
         run: |
@@ -60,6 +71,8 @@ jobs:
           from datetime import datetime, time as wall_time, timedelta
           import os
           import time
+          import json
+          from urllib.request import Request, urlopen
           from zoneinfo import ZoneInfo
 
           from main import main
@@ -72,7 +85,7 @@ jobs:
           kst = ZoneInfo("Asia/Seoul")
           now = datetime.now(kst)
           target = datetime.combine(now.date(), wall_time(8, 30), kst)
-          prep = target - timedelta(minutes=3)
+          prep = target - timedelta(minutes=10)
           deadline = target + timedelta(minutes=1)
           if (now.weekday() >= 5 or now.time() < wall_time(4, 45)
                   or now >= deadline):
@@ -87,10 +100,49 @@ jobs:
               if not target <= now < deadline:
                   raise RuntimeError("08:30 KST window missed; Telegram not called.")
 
+          # A stable, existing commit stores only non-sensitive per-day status.
+          # GitHub job concurrency serializes the read-and-claim across slots.
+          # An ambiguous claim or Telegram result fails closed rather than retrying.
+          anchor = "91d346d53b58470a9c8b6051c0e440ac0bd3a553"
+          context = f"pharma-news/auto-delivery/{target.date().isoformat()}"
+          base = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}"
+          status_headers = {
+              "Authorization": f"Bearer {os.environ['GITHUB_DELIVERY_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def status_request(path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              request = Request(base + path, data=data, headers=status_headers)
+              with urlopen(request, timeout=8) as response:
+                  return json.load(response)
+
+          def set_delivery_status(state, description):
+              return status_request(f"/statuses/{anchor}", {
+                  "state": state, "context": context, "description": description,
+                  "target_url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              })
+
+          def claim_delivery():
+              statuses = status_request(f"/commits/{anchor}/statuses?per_page=100")
+              if any(record.get("context") == context for record in statuses):
+                  print(f"Already reserved for {target.date()}; Telegram not called.")
+                  raise SystemExit(0)
+              ensure_window()
+              claim = set_delivery_status("pending", "Automatic Telegram slot reserved")
+              if claim.get("context") != context or claim.get("state") != "pending":
+                  raise RuntimeError("GitHub delivery reservation was not confirmed.")
+
           original_send = TelegramSender.send
 
           def scheduled_send(self, message):
               wait_until(target)
+              ensure_window()
+              if self.settings.dry_run:
+                  return original_send(self, message)
+              claim_delivery()
               ensure_window()
               result = original_send(self, message)
               receipt = result.get("result", {})
@@ -100,6 +152,10 @@ jobs:
                   raise RuntimeError("Telegram send could not be verified.")
               posted = datetime.fromtimestamp(receipt["date"], kst)
               print(f"Telegram receipt: message_id={receipt.get('message_id')} posted_kst={posted.isoformat()}")
+              try:
+                  set_delivery_status("success", "Telegram API returned a posting receipt")
+              except Exception:
+                  print("::warning::Receipt was logged; GitHub status update failed.")
               if posted >= deadline:
                   print("::warning::Telegram accepted the message after the 08:30 KST minute.")
               return result
